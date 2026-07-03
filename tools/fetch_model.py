@@ -1,14 +1,13 @@
-"""Fetch openpilot's driving models via sparse + LFS clone.
+"""Fetch openpilot's driving model and split it for SimSteer.
 
-Comma split the old monolithic `supercombo.onnx` into a vision model and
-a policy model:
+comma now ships a single combined `driving_supercombo.onnx` (they merged the
+old vision + policy models in #38173). SimSteer runs the vision half on
+DirectML and the policy half on CPU, because the combined graph won't
+initialize on DirectML (5-D attention vs DML's 4-D GEMM limit). So we:
 
-    driving_vision.onnx    (image encoder; takes both narrow + wide cameras)
-    driving_policy.onnx    (temporal planner / policy head)
-
-The repo also contains `big_driving_vision.onnx` and `big_driving_policy.onnx`
-but on inspection those are just symlinks back to the two files above —
-historical naming, same binaries — so we don't fetch them separately.
+  1. sparse + LFS clone just the model file from openpilot master, then
+  2. split it into `driving_vision.onnx` + `driving_policy.onnx`
+     (see tools/split_model.py — the cut is verified byte-exact on CPU).
 
 Run from the project root:
     python tools/fetch_model.py
@@ -21,11 +20,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from split_model import split  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
 OPENPILOT_REPO = "https://github.com/commaai/openpilot.git"
-MODELS_SUBPATH = "selfdrive/modeld/models"
+MODELS_SUBPATH = "openpilot/selfdrive/modeld/models"
+SUPERCOMBO = "driving_supercombo.onnx"
 
+# What SimSteer loads at runtime — produced by splitting SUPERCOMBO.
 WANTED = [
     "driving_vision.onnx",
     "driving_policy.onnx",
@@ -39,44 +43,46 @@ def run(cmd: list[str], cwd: Path | None = None) -> None:
 
 def main() -> int:
     MODELS_DIR.mkdir(exist_ok=True)
-    missing = [n for n in WANTED if not (MODELS_DIR / n).exists()
-               or (MODELS_DIR / n).stat().st_size < 1000]
-    if not missing:
-        print("all model files already present")
+    have = [n for n in WANTED
+            if (MODELS_DIR / n).exists() and (MODELS_DIR / n).stat().st_size > 1_000_000]
+    if len(have) == len(WANTED):
+        print("split models already present (delete models/*.onnx to re-fetch)")
         return 0
 
     tmp = ROOT / ".openpilot-sparse"
     if tmp.exists():
-        shutil.rmtree(tmp)
+        shutil.rmtree(tmp, ignore_errors=True)
 
     try:
         run(["git", "clone", "--depth=1", "--filter=blob:none", "--sparse",
              "--no-checkout", OPENPILOT_REPO, str(tmp)])
         run(["git", "sparse-checkout", "set", MODELS_SUBPATH], cwd=tmp)
         run(["git", "checkout"], cwd=tmp)
+        run(["git", "lfs", "pull", "--include", f"{MODELS_SUBPATH}/{SUPERCOMBO}"], cwd=tmp)
 
-        includes = ",".join(f"{MODELS_SUBPATH}/{n}" for n in WANTED)
-        run(["git", "lfs", "pull", "--include", includes], cwd=tmp)
-
-        ok = True
-        for name in WANTED:
-            src = tmp / MODELS_SUBPATH / name
-            if not src.exists():
-                print(f"WARN: {name} not found in clone", file=sys.stderr)
-                ok = False
-                continue
-            size_mb = src.stat().st_size / 1e6
-            if size_mb < 0.5:
-                print(f"WARN: {name} is only {size_mb:.3f} MB — LFS likely failed",
-                      file=sys.stderr)
-                ok = False
-                continue
-            shutil.copy2(src, MODELS_DIR / name)
-            print(f"  {name:30s} {size_mb:7.1f} MB")
-        return 0 if ok else 1
+        src = tmp / MODELS_SUBPATH / SUPERCOMBO
+        if not src.exists() or src.stat().st_size < 500_000:
+            print(f"ERROR: {SUPERCOMBO} not fetched (LFS pull failed?)", file=sys.stderr)
+            return 1
+        print(f"fetched {SUPERCOMBO} ({src.stat().st_size / 1e6:.1f} MB) — splitting:")
+        split(src, MODELS_DIR / "driving_vision.onnx", MODELS_DIR / "driving_policy.onnx")
+        return 0
     finally:
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
+        _force_rmtree(tmp)
+
+
+def _force_rmtree(path: Path) -> None:
+    """rmtree that survives Windows' read-only .git pack files."""
+    import os
+    import stat as _stat
+    if not path.exists():
+        return
+    for p in path.rglob("*"):
+        try:
+            p.chmod(_stat.S_IWRITE)
+        except OSError:
+            pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 if __name__ == "__main__":

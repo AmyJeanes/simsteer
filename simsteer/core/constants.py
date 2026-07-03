@@ -31,6 +31,16 @@ FEATURE_BUFFER_LEN = 25  # 5 s * 5 Hz
 DESIRE_LEN = 8           # one-hot width
 DESIRE_BUFFER_LEN = 25
 
+# Supercombo policy inputs. The combined model appends the current frame's
+# hidden internally, so we feed the 24 PAST frames plus the current `hidden`
+# separately (24 + 1 = the 25-frame context).
+FEATURES_FED = 24
+ACTION_WIDTH = 2
+# action_t = [lat_action_t, long_action_t] in seconds — the control-latency
+# horizons the policy conditions on (openpilot modeld: actuator_delay + frame
+# + DT/2). Tunable; SimSteer is lateral-only, so long is a sane default.
+DEFAULT_ACTION_T = (0.2, 0.2)
+
 # Vision input dims.
 MODEL_W = 256
 MODEL_H = 128
