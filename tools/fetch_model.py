@@ -25,6 +25,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
 OPENPILOT_REPO = "https://github.com/commaai/openpilot.git"
 MODELS_SUBPATH = "selfdrive/modeld/models"
+# openpilot #38173 replaced the two-stage vision+policy models with a single
+# driving_supercombo.onnx and removed the split files from master, so fetch
+# them from the last revision that still ships them.
+OPENPILOT_REF = "4988a62b310b536fb5336c35151eb2df56e37d97"
 
 WANTED = [
     "driving_vision.onnx",
@@ -50,10 +54,13 @@ def main() -> int:
         shutil.rmtree(tmp)
 
     try:
-        run(["git", "clone", "--depth=1", "--filter=blob:none", "--sparse",
-             "--no-checkout", OPENPILOT_REPO, str(tmp)])
+        tmp.mkdir(parents=True)
+        run(["git", "init", "-q"], cwd=tmp)
+        run(["git", "remote", "add", "origin", OPENPILOT_REPO], cwd=tmp)
+        run(["git", "fetch", "--depth=1", "--filter=blob:none",
+             "origin", OPENPILOT_REF], cwd=tmp)
         run(["git", "sparse-checkout", "set", MODELS_SUBPATH], cwd=tmp)
-        run(["git", "checkout"], cwd=tmp)
+        run(["git", "checkout", "-q", "FETCH_HEAD"], cwd=tmp)
 
         includes = ",".join(f"{MODELS_SUBPATH}/{n}" for n in WANTED)
         run(["git", "lfs", "pull", "--include", includes], cwd=tmp)
